@@ -9,6 +9,8 @@ on:
     paths:
       - 'src/**'
       - 'pom.xml'
+      - 'Dockerfile'
+      - '.dockerignore'
       - '.github/workflows/**'
   workflow_dispatch:
 
@@ -68,6 +70,8 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      docker_changed: ${{ steps.docker_paths.outputs.changed }}
     env:
       SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
       SONAR_ORGANIZATION: ${{ vars.SONAR_ORGANIZATION }}
@@ -99,3 +103,66 @@ jobs:
           "-Dsonar.projectKey=$SONAR_PROJECT_KEY"
           "-Dsonar.host.url=$SONAR_HOST_URL"
           -Dsonar.qualitygate.wait=true
+      - name: Check for changes to Docker build inputs
+        id: docker_paths
+        shell: bash
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          # A manual run or a missing base commit always produces an image.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] ||
+             ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null ||
+             ! git diff --quiet "$BEFORE_SHA" "$GITHUB_SHA" -- Dockerfile .dockerignore pom.xml src/main/ .github/workflows/ci.yml; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+          fi
+
+  docker:
+    name: Build and export Docker image
+    needs: [build, sonar]
+    if: needs.sonar.outputs.docker_changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set image tag and archive names
+        id: image
+        shell: bash
+        run: |
+          short_sha="${GITHUB_SHA:0:7}"
+          echo "tag=${GITHUB_REPOSITORY,,}:$short_sha" >> "$GITHUB_OUTPUT"
+          echo "archive=image-$short_sha.tar" >> "$GITHUB_OUTPUT"
+          echo "artifact=docker-image-$short_sha" >> "$GITHUB_OUTPUT"
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Build and load Linux AMD64 image
+        uses: docker/build-push-action@v7
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: 'false'
+        with:
+          context: .
+          platforms: linux/amd64
+          tags: ${{ steps.image.outputs.tag }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max,ignore-error=true
+      - name: Run and save image
+        shell: bash
+        env:
+          IMAGE: ${{ steps.image.outputs.tag }}
+          ARCHIVE: ${{ steps.image.outputs.archive }}
+        run: |
+          docker run --rm "$IMAGE"
+          docker save -o "$ARCHIVE" "$IMAGE"
+      - name: Upload Docker image archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.image.outputs.artifact }}
+          path: ${{ steps.image.outputs.archive }}
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,6 @@
+# Send only the inputs needed to package the application.
+**
+!pom.xml
+!src/
+!src/main/
+!src/main/**
