@@ -226,7 +226,7 @@ jobs:
           bin_dir="$RUNNER_TEMP/ue04-bin"
           archive="$RUNNER_TEMP/scanner.tar.gz"
           mkdir -p "$bin_dir"
-          curl --fail --silent --show-error --location --retry 3 "$url" -o "$archive"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 "$url" -o "$archive"
           printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check
           tar -xzf "$archive" -C "$bin_dir" "$binary"
           "$bin_dir/$binary" --version
