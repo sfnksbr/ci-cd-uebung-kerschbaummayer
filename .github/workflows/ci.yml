@@ -11,8 +11,14 @@ on:
       - 'pom.xml'
       - 'Dockerfile'
       - '.dockerignore'
+      - 'security/**'
       - '.github/workflows/**'
   workflow_dispatch:
+    inputs:
+      enforce_security_gate:
+        description: Fail on fixable high or critical findings in the application image
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -112,7 +118,7 @@ jobs:
           # A manual run or a missing base commit always produces an image.
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] ||
              ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null ||
-             ! git diff --quiet "$BEFORE_SHA" "$GITHUB_SHA" -- Dockerfile .dockerignore pom.xml src/main/ .github/workflows/ci.yml; then
+             ! git diff --quiet "$BEFORE_SHA" "$GITHUB_SHA" -- Dockerfile .dockerignore pom.xml src/main/ security/ .github/workflows/ci.yml; then
             echo 'changed=true' >> "$GITHUB_OUTPUT"
           else
             echo 'changed=false' >> "$GITHUB_OUTPUT"
@@ -124,6 +130,11 @@ jobs:
     if: needs.sonar.outputs.docker_changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.image.outputs.tag }}
+      archive: ${{ steps.image.outputs.archive }}
+      artifact: ${{ steps.image.outputs.artifact }}
+      short_sha: ${{ steps.image.outputs.short_sha }}
     steps:
       - name: Check out source
         uses: actions/checkout@v7
@@ -134,6 +145,7 @@ jobs:
         shell: bash
         run: |
           short_sha="${GITHUB_SHA:0:7}"
+          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
           echo "tag=${GITHUB_REPOSITORY,,}:$short_sha" >> "$GITHUB_OUTPUT"
           echo "archive=image-$short_sha.tar" >> "$GITHUB_OUTPUT"
           echo "artifact=docker-image-$short_sha" >> "$GITHUB_OUTPUT"
@@ -166,3 +178,88 @@ jobs:
           path: ${{ steps.image.outputs.archive }}
           if-no-files-found: error
           retention-days: 30
+
+  security:
+    name: Scan image with ${{ matrix.scanner }}
+    needs: docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        scanner: [Trivy, Grype]
+    steps:
+      - name: Check out scan fixture
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Download the CI-built application image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.docker.outputs.artifact }}
+          path: images
+      - name: Prepare application and scan fixture archives
+        env:
+          APP_IMAGE: ${{ needs.docker.outputs.tag }}
+          ARCHIVE: ${{ needs.docker.outputs.archive }}
+        run: |
+          docker load -i "images/$ARCHIVE"
+          docker build --build-arg "APP_IMAGE=$APP_IMAGE" -f security/Dockerfile -t ci-cd-uebung:ue04-scan-fixture .
+          mv "images/$ARCHIVE" images/app.tar
+          docker save -o images/fixture.tar ci-cd-uebung:ue04-scan-fixture
+      - name: Install verified scanner
+        env:
+          SCANNER: ${{ matrix.scanner }}
+        run: |
+          case "$SCANNER" in
+            Trivy)
+              binary=trivy
+              url=https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+              checksum=c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+              ;;
+            Grype)
+              binary=grype
+              url=https://github.com/anchore/grype/releases/download/v0.122.1/grype_0.122.1_linux_amd64.tar.gz
+              checksum=f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538
+              ;;
+          esac
+          bin_dir="$RUNNER_TEMP/ue04-bin"
+          archive="$RUNNER_TEMP/scanner.tar.gz"
+          mkdir -p "$bin_dir"
+          curl --fail --silent --show-error --location --retry 3 "$url" -o "$archive"
+          printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$bin_dir" "$binary"
+          "$bin_dir/$binary" --version
+          echo "$bin_dir" >> "$GITHUB_PATH"
+      - name: Scan both images and write JSON reports
+        env:
+          SCANNER: ${{ matrix.scanner }}
+          GRYPE_CHECK_FOR_APP_UPDATE: 'false'
+        run: |
+          mkdir -p reports
+          for variant in app fixture; do
+            echo "$SCANNER scan of $variant"
+            if [[ "$SCANNER" == Trivy ]]; then
+              time trivy image --scanners vuln --input "images/$variant.tar" --format json --output "reports/trivy-$variant.json"
+            else
+              time grype "docker-archive:images/$variant.tar" --output json --file "reports/grype-$variant.json"
+            fi
+          done
+      - name: Upload ${{ matrix.scanner }} JSON reports
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.scanner }}-reports-${{ needs.docker.outputs.short_sha }}
+          path: reports/*.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Enforce security gate on application image
+        if: inputs.enforce_security_gate
+        env:
+          SCANNER: ${{ matrix.scanner }}
+          GRYPE_CHECK_FOR_APP_UPDATE: 'false'
+        run: |
+          if [[ "$SCANNER" == Trivy ]]; then
+            trivy image --scanners vuln --input images/app.tar --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
+          else
+            grype docker-archive:images/app.tar --fail-on high --only-fixed
+          fi
